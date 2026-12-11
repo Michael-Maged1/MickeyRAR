@@ -268,10 +268,14 @@ fn delete_registry_entries() {
         r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Compress",
         r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Email",
 
-        // ProgID
+        // ProgID & Application registrations
         r"HKLM\Software\Classes\MickeyRAR.Archive",
         r"HKCU\Software\Classes\MickeyRAR.Archive",
         r"HKLM\Software\WOW6432Node\Classes\MickeyRAR.Archive",
+        r"HKLM\Software\Classes\Applications\mickey-rar.exe",
+        r"HKCU\Software\Classes\Applications\mickey-rar.exe",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths\mickey-rar.exe",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\mickey-rar.exe",
 
         // Uninstall keys
         r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\MickeyRAR",
@@ -291,11 +295,16 @@ fn delete_registry_entries() {
         delete_key(key);
     }
 
+    // Clean RegisteredApplications
+    delete_reg_value(r"HKCU\Software\RegisteredApplications", "MickeyRAR");
+    delete_reg_value(r"HKLM\Software\RegisteredApplications", "MickeyRAR");
+
     // Clean OpenWithProgids for all supported archive formats
-    for ext in &[".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".tgz", ".tbz2", ".cab", ".wim"] {
+    for ext in &[".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".cab", ".wim", ".tgz", ".tbz2", ".txz", ".z"] {
         delete_reg_value(&format!(r"HKLM\Software\Classes\{ext}\OpenWithProgids"), "MickeyRAR.Archive");
         delete_reg_value(&format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids"), "MickeyRAR.Archive");
         delete_reg_value(&format!(r"HKLM\Software\WOW6432Node\Classes\{ext}\OpenWithProgids"), "MickeyRAR.Archive");
+        delete_reg_value(&format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithProgids"), "MickeyRAR.Archive");
     }
 }
 
@@ -310,8 +319,10 @@ fn delete_appdata() {
         let p2 = PathBuf::from(&localappdata).join(r"Programs\Mickey RAR");
         let _ = fs::remove_dir_all(&p2);
     }
-    let temp_drag = env::temp_dir().join("MickeyRAR_Drag");
-    let _ = fs::remove_dir_all(&temp_drag);
+    let temp = env::temp_dir();
+    for dir_name in &["MickeyRAR_Drag", "MickeyRAR_View", "MickeyRAR_Batch_Extract", "MickeyRAR_Batch_Compress"] {
+        let _ = fs::remove_dir_all(temp.join(dir_name));
+    }
 }
 
 fn schedule_reboot_delete(path: &Path) {

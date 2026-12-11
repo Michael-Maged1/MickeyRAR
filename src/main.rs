@@ -865,7 +865,12 @@ fn cleanup_stale_temp_dirs() {
         let base = std::env::temp_dir();
         let max_age = Duration::from_secs(3600); // 1 hour
         let now = std::time::SystemTime::now();
-        for folder_name in &["MickeyRAR_View", "MickeyRAR_Drag"] {
+        for folder_name in &[
+            "MickeyRAR_View",
+            "MickeyRAR_Drag",
+            "MickeyRAR_Batch_Extract",
+            "MickeyRAR_Batch_Compress",
+        ] {
             let dir = base.join(folder_name);
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
@@ -1172,7 +1177,18 @@ fn run_context_extraction_with_options(
         }
     });
 
-    ui.on_show_mode(|| {});
+    {
+        let mode_weak = ui.as_weak();
+        ui.on_show_mode(move || {
+            if let Some(p) = mode_weak.upgrade() {
+                p.set_action_text(if arabic {
+                    "وضع التشغيل: ضغط/استخراج متعدد المسارات (Multi-Thread)"
+                } else {
+                    "Mode: Multi-threaded normal priority"
+                }.into());
+            }
+        });
+    }
     ui.on_show_help(|| {
         let _ = webbrowser::open("https://github.com/Michael-Maged1/MickeyRAR");
     });
@@ -1515,16 +1531,140 @@ fn run_context_extract_to(paths: Vec<PathBuf>, arabic: bool) -> Result<(), Box<d
     Ok(())
 }
 
-fn run_context_compression(paths: Vec<PathBuf>, arabic: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn coordinate_context_compression(
+    operation: &str,
+    paths: Vec<PathBuf>,
+    arabic: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let queue_dir = std::env::temp_dir().join("MickeyRAR_Batch_Compress");
+    let _ = fs::create_dir_all(&queue_dir);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let req_file = queue_dir.join(format!("req_{}_{}.txt", std::process::id(), nanos));
+
+    let mut content = format!("{}\n", operation);
+    for p in &paths {
+        content.push_str(&p.to_string_lossy());
+        content.push('\n');
+    }
+    let _ = fs::write(&req_file, content);
+
+    // Attempt to acquire the master coordinator lock so only ONE window opens
+    #[cfg(windows)]
+    let (is_master, mutex_handle) = {
+        let mutex_name: Vec<u16> = "Local\\MickeyRAR_Compress_Coordinator\0".encode_utf16().collect();
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateMutexW(
+                std::ptr::null(),
+                1,
+                mutex_name.as_ptr(),
+            )
+        };
+        let is_first = if handle.is_null() {
+            true
+        } else {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            err != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
+        };
+        (is_first, handle)
+    };
+
+    #[cfg(not(windows))]
+    let (is_master, mutex_handle): (bool, *mut std::ffi::c_void) = (true, std::ptr::null_mut());
+
+    if !is_master {
+        // Our paths are already queued in queue_dir; let the master instance handle everything.
+        return Ok(());
+    }
+
+    // Wait briefly so Explorer finishes spawning sibling processes for the rest of the selection.
+    thread::sleep(Duration::from_millis(280));
+
+    let mut all_paths: Vec<PathBuf> = Vec::new();
+    let mut final_op = operation.to_string();
+
+    if let Ok(entries) = fs::read_dir(&queue_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("txt") {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    let mut lines = text.lines();
+                    if let Some(op) = lines.next() {
+                        if !op.trim().is_empty() {
+                            final_op = op.trim().to_string();
+                        }
+                    }
+                    for line in lines {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let p = PathBuf::from(trimmed);
+                            if p.exists() && !all_paths.contains(&p) {
+                                all_paths.push(p);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    if all_paths.is_empty() {
+        all_paths = paths;
+    }
+
+    let result = match final_op.as_str() {
+        "--add" => run_archive_dialog(all_paths, arabic),
+        "--compress-email" => run_context_compression_with_email(all_paths, arabic, true),
+        "--compress" => run_context_compression_with_email(all_paths, arabic, false),
+        _ => run_context_compression_with_email(all_paths, arabic, false),
+    };
+
+    #[cfg(windows)]
+    if !mutex_handle.is_null() {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(mutex_handle);
+        }
+    }
+
+    result
+}
+
+fn run_context_compression_with_email(
+    paths: Vec<PathBuf>,
+    arabic: bool,
+    open_email: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if paths.is_empty() { return Err("No files were selected".into()); }
     let folder = paths[0].parent().ok_or("Cannot determine the selected file folder")?.to_path_buf();
-    let mut output = folder.join("MickeyRAR-archive.zip");
+    let default_stem = if paths.len() == 1 {
+        paths[0].file_stem().unwrap_or_default().to_string_lossy().to_string()
+    } else {
+        folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "MickeyRAR-archive".into())
+    };
+    let stem = if default_stem.trim().is_empty() { "MickeyRAR-archive".to_string() } else { default_stem };
+    let mut output = folder.join(format!("{stem}.zip"));
     let mut suffix = 2;
     while output.exists() {
-        output = folder.join(format!("MickeyRAR-archive-{suffix}.zip"));
+        output = folder.join(format!("{stem}-{suffix}.zip"));
         suffix += 1;
     }
-    run_context_compression_with_options(paths, output, "zip", 9, false, arabic)
+    let res = run_context_compression_with_options(paths, output.clone(), "zip", 9, false, arabic);
+    if open_email && res.is_ok() && output.is_file() {
+        let name = output.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let subject = name.replace(' ', "%20");
+        let body = format!("Attached archive: {}", output.display()).replace(' ', "%20");
+        let _ = webbrowser::open(&format!("mailto:?subject={subject}&body={body}"));
+        #[cfg(windows)]
+        {
+            let mut explorer = std::process::Command::new("explorer.exe");
+            let _ = explorer.arg(format!("/select,\"{}\"", output.display())).spawn();
+        }
+    }
+    res
 }
 
 /// Slint hides a window when it is closed, but on some Windows setups the event
@@ -1644,7 +1784,18 @@ fn run_context_compression_full(
         }
     });
 
-    ui.on_show_mode(|| {});
+    {
+        let mode_weak = ui.as_weak();
+        ui.on_show_mode(move || {
+            if let Some(p) = mode_weak.upgrade() {
+                p.set_action_text(if arabic {
+                    "وضع التشغيل: ضغط/استخراج متعدد المسارات (Multi-Thread)"
+                } else {
+                    "Mode: Multi-threaded normal priority"
+                }.into());
+            }
+        });
+    }
     ui.on_show_help(|| {
         let _ = webbrowser::open("https://github.com/Michael-Maged1/MickeyRAR");
     });
@@ -1670,6 +1821,7 @@ fn run_context_compression_full(
     let mut paused_accum = Duration::ZERO;
     let mut pause_started: Option<Instant> = None;
     let timer = Timer::default();
+    let close_timer_holder: Arc<Mutex<Option<Timer>>> = Arc::new(Mutex::new(None));
     let mut shown_percent = u8::MAX;
     timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
         if let Some(ui) = weak.upgrade() {
@@ -1712,6 +1864,7 @@ fn run_context_compression_full(
                 shown_percent = percent;
             }
             if let Ok(result) = timer_receiver.lock().unwrap().try_recv() {
+                let mut close_delay_ms = 1000;
                 match result {
                     Ok(RunOutcome::Finished) => {
                         ui.set_progress(1.0);
@@ -1722,10 +1875,22 @@ fn run_context_compression_full(
                         ui.set_time_left("00:00:00".into());
                         ui.set_action_text(if arabic { format!("تم إنشاء ملف {format_name} بنجاح ✔") } else { format!("{format_name} archive created successfully ✔") }.into());
                     }
-                    Ok(RunOutcome::Cancelled) => { ui.set_action_text(if arabic { "تم إلغاء العملية" } else { "Compression cancelled" }.into()); }
-                    Err(error) => { ui.set_action_text(format!("Error: {error}").into()); }
+                    Ok(RunOutcome::Cancelled) => {
+                        ui.set_action_text(if arabic { "تم إلغاء العملية" } else { "Compression cancelled" }.into());
+                    }
+                    Err(error) => {
+                        close_delay_ms = 4000;
+                        ui.set_action_text(if arabic { "خطأ في الضغط" } else { "Compression error" }.into());
+                        ui.set_current_file(error.into());
+                    }
                 }
-                let _ = slint::quit_event_loop();
+                let holder = close_timer_holder.clone();
+                let auto_close = Timer::default();
+                auto_close.start(TimerMode::SingleShot, Duration::from_millis(close_delay_ms), move || {
+                    let _ = slint::quit_event_loop();
+                    *holder.lock().unwrap() = None;
+                });
+                *close_timer_holder.lock().unwrap() = Some(auto_close);
             }
         }
     });
@@ -3463,7 +3628,18 @@ fn start_in_app_extraction_with_policy(
         }
     });
 
-    progress_ui.on_show_mode(|| {});
+    {
+        let mode_weak = progress_ui.as_weak();
+        progress_ui.on_show_mode(move || {
+            if let Some(p) = mode_weak.upgrade() {
+                p.set_action_text(if arabic {
+                    "وضع التشغيل: متعدد المسارات (Multi-Thread)"
+                } else {
+                    "Mode: Multi-threaded normal priority"
+                }.into());
+            }
+        });
+    }
     progress_ui.on_show_help(|| {
         let _ = webbrowser::open("https://github.com/Michael-Maged1/MickeyRAR");
     });
@@ -3864,7 +4040,18 @@ fn run_in_app_extract_and_open(
         }
     });
 
-    progress_ui.on_show_mode(|| {});
+    {
+        let mode_weak = progress_ui.as_weak();
+        progress_ui.on_show_mode(move || {
+            if let Some(p) = mode_weak.upgrade() {
+                p.set_action_text(if arabic {
+                    "وضع التشغيل: متعدد المسارات (Multi-Thread)"
+                } else {
+                    "Mode: Multi-threaded normal priority"
+                }.into());
+            }
+        });
+    }
     progress_ui.on_show_help(|| {
         let _ = webbrowser::open("https://github.com/Michael-Maged1/MickeyRAR");
     });
@@ -4035,7 +4222,18 @@ fn run_in_app_test_archive(
         }
     });
 
-    progress_ui.on_show_mode(|| {});
+    {
+        let mode_weak = progress_ui.as_weak();
+        progress_ui.on_show_mode(move || {
+            if let Some(p) = mode_weak.upgrade() {
+                p.set_action_text(if arabic {
+                    "وضع التشغيل: متعدد المسارات (Multi-Thread)"
+                } else {
+                    "Mode: Multi-threaded normal priority"
+                }.into());
+            }
+        });
+    }
     progress_ui.on_show_help(|| {
         let _ = webbrowser::open("https://github.com/Michael-Maged1/MickeyRAR");
     });
@@ -4241,7 +4439,18 @@ fn run_in_app_compression(
         }
     });
 
-    progress_ui.on_show_mode(|| {});
+    {
+        let mode_weak = progress_ui.as_weak();
+        progress_ui.on_show_mode(move || {
+            if let Some(p) = mode_weak.upgrade() {
+                p.set_action_text(if arabic {
+                    "وضع التشغيل: متعدد المسارات (Multi-Thread)"
+                } else {
+                    "Mode: Multi-threaded normal priority"
+                }.into());
+            }
+        });
+    }
     progress_ui.on_show_help(|| {
         let _ = webbrowser::open("https://github.com/Michael-Maged1/MickeyRAR");
     });
@@ -4506,8 +4715,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let paths = context_paths();
         let arabic = load_language().is_arabic();
         match operation.as_str() {
-            "--add" => return run_archive_dialog(paths, arabic),
-            "--compress" | "--compress-email" => return run_context_compression(paths, arabic),
+            "--add" | "--compress" | "--compress-email" => {
+                return coordinate_context_compression(operation.as_str(), paths, arabic);
+            }
             "--extract-here" | "--extract-to" | "--extract-to-folder" => {
                 return coordinate_context_extraction(operation.as_str(), paths, arabic);
             }
@@ -6124,36 +6334,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let weak_bg = weak.clone();
                 thread::spawn(move || {
+                    enum ScanResult { Clean, Threats, Unavailable(String) }
                     let defender = PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe");
-                    let clean = if defender.exists() {
+                    let scan_result = if defender.exists() {
                         let mut cmd = std::process::Command::new(&defender);
                         #[cfg(windows)]
                         cmd.creation_flags(CREATE_NO_WINDOW);
                         cmd.args(["-Scan", "-ScanType", "3", "-File", &target.to_string_lossy()]);
                         match cmd.output() {
-                            Ok(output) => output.status.success() || output.status.code() == Some(0),
-                            Err(_) => true,
+                            Ok(output) if output.status.success() => ScanResult::Clean,
+                            Ok(output) if output.status.code() == Some(2) => ScanResult::Threats,
+                            Ok(output) => ScanResult::Unavailable(format!("exit code {:?}", output.status.code())),
+                            Err(e) => ScanResult::Unavailable(e.to_string()),
                         }
                     } else {
-                        thread::sleep(Duration::from_millis(600));
-                        true
+                        ScanResult::Unavailable("Windows Defender not found".to_string())
                     };
 
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak_bg.upgrade() {
                             let arabic = ui.get_arabic_mode();
-                            let msg = if clean {
-                                if arabic {
+                            let msg = match scan_result {
+                                ScanResult::Clean => if arabic {
                                     format!("Windows Defender: تم فحص [{}] بنجاح - الملفات آمنة ولا توجد تهديدات", target_name)
                                 } else {
                                     format!("Windows Defender: Scan completed for [{}] - 0 threats detected, files are clean", target_name)
-                                }
-                            } else {
-                                if arabic {
+                                },
+                                ScanResult::Threats => if arabic {
                                     format!("تحذير: تم العثور على تنبيهات أمنية أثناء فحص [{}]", target_name)
                                 } else {
                                     format!("Warning: Security alerts detected during scan of [{}]", target_name)
-                                }
+                                },
+                                ScanResult::Unavailable(reason) => if arabic {
+                                    format!("تعذّر تشغيل فحص Windows Defender ({reason})")
+                                } else {
+                                    format!("Could not run Windows Defender scan ({reason})")
+                                },
                             };
                             ui.set_status(msg.into());
                         }
@@ -6215,7 +6431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = state.clone();
         ui.on_nav_favorite(move |fav| {
             if let Some(ui) = weak.upgrade() {
-                let base = std::env::var_os("USERPROFILE").map(PathBuf::from);
+                let base = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
                 let target = match fav.as_str() {
                     "desktop" => base.map(|b| b.join("Desktop")),
                     "downloads" => base.map(|b| b.join("Downloads")),
@@ -6409,13 +6625,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &temp_installer.to_string_lossy(),
                     &dl_url,
                 ]);
-                let ok_download = curl
-                    .status()
-                    .map(|st| st.success())
-                    .unwrap_or(false)
-                    && fs::metadata(&temp_installer)
-                        .map(|m| m.len() > 1_000_000)
-                        .unwrap_or(false);
+                let ok_download = match curl.spawn() {
+                    Ok(mut child) => loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => break st.success(),
+                            Ok(None) => {
+                                let bytes = fs::metadata(&temp_installer).map(|m| m.len()).unwrap_or(0);
+                                let mb = bytes as f64 / (1024.0 * 1024.0);
+                                let weak_p = weak_bg.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = weak_p.upgrade() {
+                                        let msg = if arabic {
+                                            format!("جاري تنزيل ملف التحديث من GitHub... ({mb:.1} MB)")
+                                        } else {
+                                            format!("Downloading update installer from GitHub... ({mb:.1} MB)")
+                                        };
+                                        ui.set_update_dialog_body(msg.into());
+                                    }
+                                });
+                                thread::sleep(Duration::from_millis(250));
+                            }
+                            Err(_) => break false,
+                        }
+                    },
+                    Err(_) => false,
+                } && fs::metadata(&temp_installer)
+                    .map(|m| m.len() > 1_000_000)
+                    .unwrap_or(false);
 
                 #[cfg(windows)]
                 let valid_binary = ok_download

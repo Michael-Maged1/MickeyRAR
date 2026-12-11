@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use slint::{slint, ComponentHandle, Timer, TimerMode};
-use std::{cell::RefCell, env, fs, path::PathBuf, process::Command, rc::Rc, time::Duration};
+use std::{env, fs, path::PathBuf, process::Command, rc::Rc, time::Duration};
 use std::os::windows::process::CommandExt;
 
 #[path = "../src/winicon.rs"]
@@ -356,67 +356,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ui) = center_weak.upgrade() { center_window(&ui.window()); }
         winicon::install();
     });
-    let progress = Rc::new(RefCell::new(0.0_f32));
-    let progress_state = progress.clone();
+    let step = Rc::new(std::cell::Cell::new(0u8));
     let ui_weak = ui.as_weak();
     let timer = Timer::default();
     let installed = Rc::new(std::cell::Cell::new(false));
 
-    timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
+    let program_files = env::var_os("ProgramW6432")
+        .or_else(|| env::var_os("ProgramFiles"))
+        .unwrap_or_else(|| "C:\\Program Files".into());
+    let install_dir = PathBuf::from(program_files).join("Mickey RAR");
+    let executable = install_dir.join("mickey-rar.exe");
+    let seven_zip = install_dir.join("7z.exe");
+    let seven_zip_dll = install_dir.join("7z.dll");
+    let seven_zip_sfx = install_dir.join("7z.sfx");
+    let uninstaller = install_dir.join("uninstall.exe");
+    let icon_file = install_dir.join("icon.ico");
+
+    timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
         if installed.get() { return; }
         let Some(ui) = ui_weak.upgrade() else { return; };
-        let mut value = progress_state.borrow_mut();
-        *value = (*value + 0.12).min(1.0);
-        ui.set_progress(*value);
-        if *value < 1.0 { return; }
 
-        let program_files = env::var_os("ProgramW6432")
-            .or_else(|| env::var_os("ProgramFiles"))
-            .unwrap_or_else(|| "C:\\Program Files".into());
-        let install_dir = PathBuf::from(program_files).join("Mickey RAR");
-        let executable = install_dir.join("mickey-rar.exe");
-        let seven_zip = install_dir.join("7z.exe");
-        let seven_zip_dll = install_dir.join("7z.dll");
-        let seven_zip_sfx = install_dir.join("7z.sfx");
-        let uninstaller = install_dir.join("uninstall.exe");
-        let icon_file = install_dir.join("icon.ico");
-
-        // Close any running Mickey RAR instance so Windows releases file locks during upgrade
-        let mut kill_cmd = Command::new("taskkill.exe");
-        kill_cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = kill_cmd.args(["/F", "/IM", "mickey-rar.exe"]).status();
-
-        if fs::create_dir_all(&install_dir).is_err() {
-            std::process::exit(1);
-        }
-        let mut wrote_exe = false;
-        for _ in 0..15 {
-            if fs::write(&executable, PROGRAM_BYTES).is_ok() {
-                wrote_exe = true;
-                break;
+        match step.get() {
+            0 => {
+                ui.set_progress(0.10);
+                // Close any running Mickey RAR instance so Windows releases file locks during upgrade
+                let mut kill_cmd = Command::new("taskkill.exe");
+                kill_cmd.creation_flags(CREATE_NO_WINDOW);
+                let _ = kill_cmd.args(["/F", "/IM", "mickey-rar.exe"]).status();
+                if fs::create_dir_all(&install_dir).is_err() {
+                    std::process::exit(1);
+                }
+                step.set(1);
             }
-            std::thread::sleep(Duration::from_millis(150));
+            1 => {
+                ui.set_progress(0.35);
+                let mut wrote_exe = false;
+                for _ in 0..15 {
+                    if fs::write(&executable, PROGRAM_BYTES).is_ok() {
+                        wrote_exe = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                if !wrote_exe
+                    || fs::write(&seven_zip, SEVEN_ZIP_BYTES).is_err()
+                    || fs::write(&seven_zip_dll, SEVEN_ZIP_DLL_BYTES).is_err()
+                    || fs::write(&seven_zip_sfx, SEVEN_ZIP_SFX_BYTES).is_err()
+                    || fs::write(&uninstaller, UNINSTALLER_BYTES).is_err()
+                    || fs::write(&icon_file, ICON_BYTES).is_err()
+                {
+                    std::process::exit(1);
+                }
+                step.set(2);
+            }
+            2 => {
+                ui.set_progress(0.60);
+                register_context_menu(&executable);
+                step.set(3);
+            }
+            3 => {
+                ui.set_progress(0.78);
+                apply_archive_associations();
+                step.set(4);
+            }
+            4 => {
+                ui.set_progress(0.92);
+                register_uninstall(&install_dir, &executable, &uninstaller);
+                create_desktop_shortcut(&executable);
+                notify_association_change();
+                step.set(5);
+            }
+            _ => {
+                ui.set_progress(1.0);
+                installed.set(true);
+                // Silent finish: launch Mickey RAR and close installer cleanly
+                let _ = Command::new(&executable).spawn();
+                std::thread::sleep(Duration::from_millis(250));
+                std::process::exit(0);
+            }
         }
-        if !wrote_exe
-            || fs::write(&seven_zip, SEVEN_ZIP_BYTES).is_err()
-            || fs::write(&seven_zip_dll, SEVEN_ZIP_DLL_BYTES).is_err()
-            || fs::write(&seven_zip_sfx, SEVEN_ZIP_SFX_BYTES).is_err()
-            || fs::write(&uninstaller, UNINSTALLER_BYTES).is_err()
-            || fs::write(&icon_file, ICON_BYTES).is_err()
-        {
-            std::process::exit(1);
-        }
-        register_context_menu(&executable);
-        apply_archive_associations();
-        register_uninstall(&install_dir, &executable, &uninstaller);
-        create_desktop_shortcut(&executable);
-        notify_association_change();
-        installed.set(true);
-
-        // Silent finish: launch Mickey RAR and close installer cleanly
-        let _ = Command::new(&executable).spawn();
-        std::thread::sleep(Duration::from_millis(250));
-        std::process::exit(0);
     });
 
     ui.run()?;
