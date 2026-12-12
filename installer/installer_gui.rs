@@ -14,8 +14,11 @@ fn center_window(window: &slint::Window) {
     unsafe extern "system" { fn GetSystemMetrics(index: i32) -> i32; }
     let (screen_width, screen_height) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     let size = window.size();
-    let x = ((screen_width - size.width as i32) / 2).max(0);
-    let y = ((screen_height - size.height as i32) / 2).max(0);
+    let scale = window.scale_factor().max(1.0);
+    let w = if size.width > 0 { size.width as i32 } else { (420.0 * scale).round() as i32 };
+    let h = if size.height > 0 { size.height as i32 } else { (150.0 * scale).round() as i32 };
+    let x = ((screen_width - w) / 2).max(0);
+    let y = ((screen_height - h) / 2).max(0);
     window.set_position(PhysicalPosition::new(x, y));
 }
 
@@ -257,17 +260,19 @@ fn register_context_menu(executable: &PathBuf) {
         registry_value(&format!(r"{base}\RegisteredApplications"), "MickeyRAR", r"Software\MickeyRAR\Capabilities");
     }
 
-    // Register Applications\mickey-rar.exe
+    // Keep Applications\mickey-rar.exe for FriendlyAppName / icon resolution, but set
+    // NoOpenWith and drop SupportedTypes so Windows 11 doesn't list a second duplicate
+    // "Mickey RAR" entry under "More options" alongside MickeyRAR.Archive.
     for base in [r"HKLM\Software\Classes\Applications", r"HKCU\Software\Classes\Applications"] {
         let app_entry = format!(r"{base}\mickey-rar.exe");
+        registry_delete(&format!(r"{app_entry}\SupportedTypes"));
         registry_value(&app_entry, "FriendlyAppName", "Mickey RAR");
+        registry_value(&app_entry, "NoOpenWith", "");
         registry_dword(&app_entry, "EditFlags", 0x00010000);
         registry_value(&format!(r"{app_entry}\DefaultIcon"), "", &icon_val);
         registry_value(&format!(r"{app_entry}\shell\open"), "FriendlyAppName", "Mickey RAR");
+        registry_value(&format!(r"{app_entry}\shell\open"), "Icon", &icon_val);
         registry_value(&format!(r"{app_entry}\shell\open\command"), "", &format!("\"{executable_str}\" \"%1\""));
-        for ext in &extensions {
-            registry_value(&format!(r"{app_entry}\SupportedTypes"), ext, "");
-        }
     }
 
     // App Paths
@@ -350,12 +355,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let ui = InstallerWindow::new()?;
-    let center_timer = Timer::default();
-    let center_weak = ui.as_weak();
-    center_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || {
-        if let Some(ui) = center_weak.upgrade() { center_window(&ui.window()); }
-        winicon::install();
-    });
+    center_window(&ui.window());
+    let _ = ui.show();
+    winicon::install();
     let step = Rc::new(std::cell::Cell::new(0u8));
     let ui_weak = ui.as_weak();
     let timer = Timer::default();

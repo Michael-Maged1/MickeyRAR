@@ -26,15 +26,34 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 slint::include_modules!();
 
 #[cfg(windows)]
-fn center_window(window: &slint::Window) {
+fn center_window_with_fallback(window: &slint::Window, fallback_logical_w: u32, fallback_logical_h: u32) {
     use slint::PhysicalPosition;
     unsafe extern "system" { fn GetSystemMetrics(index: i32) -> i32; }
     let (screen_width, screen_height) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     let size = window.size();
-    let x = ((screen_width - size.width as i32) / 2).max(0);
-    let y = ((screen_height - size.height as i32) / 2).max(0);
+    let scale = window.scale_factor().max(1.0);
+    let w = if size.width > 0 {
+        size.width as i32
+    } else {
+        (fallback_logical_w as f32 * scale).round() as i32
+    };
+    let h = if size.height > 0 {
+        size.height as i32
+    } else {
+        (fallback_logical_h as f32 * scale).round() as i32
+    };
+    let x = ((screen_width - w) / 2).max(0);
+    let y = ((screen_height - h) / 2).max(0);
     window.set_position(PhysicalPosition::new(x, y));
 }
+
+#[cfg(windows)]
+fn center_window(window: &slint::Window) {
+    center_window_with_fallback(window, 1040, 660);
+}
+
+#[cfg(not(windows))]
+fn center_window_with_fallback(_window: &slint::Window, _w: u32, _h: u32) {}
 
 #[cfg(not(windows))]
 fn center_window(_window: &slint::Window) {}
@@ -1116,13 +1135,9 @@ fn run_context_extraction_with_options(
     let ui = ProgressWindow::new()?;
     quit_process_on_close(&ui.window());
     ui.set_rtl(arabic);
-
-    let center_timer = Timer::default();
-    let center_weak = ui.as_weak();
-    center_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || {
-        if let Some(ui) = center_weak.upgrade() { center_window(&ui.window()); }
-        winicon::install();
-    });
+    center_window_with_fallback(&ui.window(), 430, 290);
+    let _ = ui.show();
+    winicon::install();
 
     let first_name = archives[0].file_name().unwrap_or_default().to_string_lossy().to_string();
     let total_archives_count = archives.len();
@@ -1740,13 +1755,10 @@ fn run_context_compression_full(
     let receiver = Arc::new(Mutex::new(receiver));
 
     let ui = CompressionWindow::new()?;
-    let center_timer = Timer::default();
-    let center_weak = ui.as_weak();
-    center_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || {
-        if let Some(ui) = center_weak.upgrade() { center_window(&ui.window()); }
-        winicon::install();
-    });
     ui.set_rtl(arabic);
+    center_window_with_fallback(&ui.window(), 430, 290);
+    let _ = ui.show();
+    winicon::install();
     let archive_name = output.file_name().unwrap_or_default().to_string_lossy().to_string();
     ui.set_archive_name(archive_name.clone().into());
     ui.set_current_file(archive_name.clone().into());
@@ -1968,9 +1980,9 @@ fn run_archive_dialog(paths: Vec<PathBuf>, arabic: bool) -> Result<(), Box<dyn s
         }
     });
     ui.on_cancel({ let sender = sender.clone(); move || { let _ = sender.send(None); let _ = slint::quit_event_loop(); } });
-    let center_timer = Timer::default();
-    let center_weak = ui.as_weak();
-    center_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || { if let Some(ui) = center_weak.upgrade() { center_window(&ui.window()); } winicon::install(); });
+    center_window_with_fallback(&ui.window(), 560, 455);
+    let _ = ui.show();
+    winicon::install();
     ui.run()?;
     let Some(Some(request)) = receiver.try_iter().last() else { return Ok(()); };
     let mut name = PathBuf::from(request.name.trim());
@@ -3113,18 +3125,24 @@ fn register_file_associations() -> Result<(), String> {
         reg_val(&format!(r"{base}\RegisteredApplications"), "MickeyRAR", r"Software\MickeyRAR\Capabilities");
     }
 
+    let reg_del = |key: &str| {
+        let mut cmd = Command::new("reg.exe");
+        cmd.creation_flags(0x08000000);
+        let _ = cmd.args(["DELETE", key, "/f"]).status();
+    };
+
     for base in [r"HKCU\Software\Classes\Applications", r"HKLM\Software\Classes\Applications"] {
         let app_entry = format!(r"{base}\mickey-rar.exe");
+        reg_del(&format!(r"{app_entry}\SupportedTypes"));
         reg_val(&app_entry, "FriendlyAppName", "Mickey RAR");
+        reg_val(&app_entry, "NoOpenWith", "");
         // "Open with" resolves this Application entry instead of the ProgID, so
         // it needs the same FTA_OpenIsSafe flag to skip the MOTW warning.
         reg_dword(&app_entry, "EditFlags", 0x00010000);
         reg_val(&format!(r"{app_entry}\DefaultIcon"), "", &icon_val);
         reg_val(&format!(r"{app_entry}\shell\open"), "FriendlyAppName", "Mickey RAR");
+        reg_val(&format!(r"{app_entry}\shell\open"), "Icon", &icon_val);
         reg_val(&format!(r"{app_entry}\shell\open\command"), "", &format!("\"{exe_str}\" \"%1\""));
-        for ext in &extensions {
-            reg_val(&format!(r"{app_entry}\SupportedTypes"), ext, "");
-        }
     }
 
     for base in [r"HKCU\Software", r"HKLM\Software"] {
@@ -4726,20 +4744,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let ui = MainWindow::new()?;
     quit_process_on_close(&ui.window());
-    let center_timer = Timer::default();
-    let center_weak = ui.as_weak();
     cleanup_stale_temp_dirs();
-    center_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || {
-        if let Some(ui) = center_weak.upgrade() {
-            center_window(&ui.window());
-            winicon::install_with_theme(ui.get_dark_mode());
-        } else {
-            winicon::install();
-        }
-    });
     let language = Rc::new(RefCell::new(load_language()));
     ui.set_arabic_mode(language.borrow().is_arabic());
-    ui.set_dark_mode(load_dark_mode());
+    let initial_dark = load_dark_mode();
+    ui.set_dark_mode(initial_dark);
     let drives_vec = detect_available_drives();
     ui.set_available_drives(ModelRc::new(VecModel::from(drives_vec)));
     let snap_dark = std::env::args().any(|a| a == "--snap-dark");
@@ -4749,6 +4758,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if snap_light || std::env::args().any(|a| a == "--light") {
         ui.set_dark_mode(false);
     }
+    center_window_with_fallback(&ui.window(), 1040, 660);
+    let _ = ui.show();
+    winicon::install_with_theme(ui.get_dark_mode());
     let snap_timer = Timer::default();
     let snap_weak = ui.as_weak();
     snap_timer.start(TimerMode::SingleShot, Duration::from_millis(500), move || {
@@ -6665,12 +6677,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     #[cfg(windows)]
                     {
                         if std::process::Command::new(&temp_installer).spawn().is_err() {
-                            let escaped = temp_installer.display().to_string().replace('\'', "''");
-                            let mut ps = std::process::Command::new("powershell.exe");
-                            ps.creation_flags(CREATE_NO_WINDOW);
-                            let _ = ps
-                                .args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{escaped}'")])
-                                .spawn();
+                            use std::os::windows::ffi::OsStrExt;
+                            let wide_path: Vec<u16> = temp_installer
+                                .as_os_str()
+                                .encode_wide()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+                            unsafe {
+                                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                                    std::ptr::null_mut(),
+                                    verb.as_ptr(),
+                                    wide_path.as_ptr(),
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    1,
+                                );
+                            }
                         }
                         std::process::exit(0);
                     }
@@ -6720,11 +6743,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     });
-
-    // Keep Windows from prompting "Do you want to open this file?" for archives
-    // that carry the mark-of-the-web. Done off-thread so startup stays instant.
-    #[cfg(windows)]
-    thread::spawn(|| trust_archive_file_types(&ARCHIVE_EXTENSIONS));
 
     ui.run()?;
     Ok(())

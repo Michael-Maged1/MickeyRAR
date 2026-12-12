@@ -3,9 +3,11 @@ fn main() {
     if cfg!(target_os = "windows") {
         let mut resource = winres::WindowsResource::new();
         resource.set_icon("assets/icon.ico");
-        resource.set("FileDescription", "Mickey RAR");
+        resource.set("FileDescription", "Mickey RAR Archive Manager");
         resource.set("ProductName", "Mickey RAR");
         resource.set("CompanyName", "Michael Maged");
+        resource.set("FileVersion", env!("CARGO_PKG_VERSION"));
+        resource.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         resource.set("OriginalFilename", "mickey-rar.exe");
         if std::env::var("CARGO_BIN_NAME").as_deref() == Ok("mickey-rar-installer") {
             resource.set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
