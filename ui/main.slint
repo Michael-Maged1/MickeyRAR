@@ -263,6 +263,8 @@ export component MainWindow inherits Window {
     in-out property <bool> show-context-menu: false;
     in-out property <length> context-menu-x: 100px;
     in-out property <length> context-menu-y: 100px;
+    in-out property <bool> in-archive: false;
+    in-out property <int> selected-count: 0;
     in-out property <[string]> available-drives: ["C:\\"];
     in-out property <int> sort-column: 0;
     in-out property <bool> sort-ascending: true;
@@ -912,6 +914,7 @@ export component MainWindow inherits Window {
                                 if (dx > 10px || dx < -10px || dy > 10px || dy < -10px) {
                                     self.is-dragging-row = true;
                                     root.start-drag(idx);
+                                    self.is-dragging-row = false;
                                 }
                             }
                         }
@@ -1358,8 +1361,16 @@ export component MainWindow inherits Window {
             spacing: 1px;
 
             DropdownMenuItem { text: root.arabic-mode ? "فتح / عرض" : "Open / View"; shortcut: "Enter"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.open-selected(); } }
-            DropdownMenuItem { text: root.arabic-mode ? "استخراج المحدد إلى..." : "Extract selected to..."; shortcut: "Alt+E"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.extract-archive(); } }
-            DropdownMenuItem { text: root.arabic-mode ? "إضافة إلى أرشيف..." : "Add to archive..."; shortcut: "Alt+A"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.create-archive(); } }
+            if root.in-archive : DropdownMenuItem { text: root.arabic-mode ? "استخراج إلى..." : "Extract to..."; shortcut: "Alt+E"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.extract-archive(); } }
+            if !root.in-archive : DropdownMenuItem {
+                text: root.arabic-mode
+                    ? (root.selected-count > 1 ? "ضغط الملفات..." : "ضغط الملف...")
+                    : (root.selected-count > 1 ? "Compress files..." : "Compress file...");
+                shortcut: "Alt+A";
+                dark-mode: root.dark-mode;
+                activated => { root.show-context-menu = false; root.create-archive(); }
+            }
+            if !root.in-archive : DropdownMenuItem { text: root.arabic-mode ? "استخراج إلى..." : "Extract to..."; shortcut: "Alt+E"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.extract-archive(); } }
             MenuDivider { dark-mode: root.dark-mode; }
             DropdownMenuItem { text: root.arabic-mode ? "إعادة تسمية..." : "Rename..."; shortcut: "F2"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.start-rename(); } }
             DropdownMenuItem { text: root.arabic-mode ? "نسخ المسار" : "Copy path"; shortcut: "Ctrl+C"; dark-mode: root.dark-mode; activated => { root.show-context-menu = false; root.copy-selected-path(); } }

@@ -159,8 +159,11 @@ fn register_context_menu(executable: &PathBuf) {
     registry_delete_value(r"HKLM\Software\RegisteredApplications", "MickeyRAR");
 
     for old_key in [
+        r"HKLM\Software\Classes\*\shell\MickeyRAR",
+        r"HKLM\Software\Classes\Directory\shell\MickeyRAR",
         r"HKCU\Software\Classes\*\shell\MickeyRAR",
         r"HKCU\Software\Classes\Directory\shell\MickeyRAR",
+        r"HKCU\Software\Classes\AllFilesystemObjects\shell\MickeyRAR",
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Open",
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Add",
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Compress",
@@ -178,20 +181,37 @@ fn register_context_menu(executable: &PathBuf) {
     } else {
         format!("\"{executable_str}\",0")
     };
-    let commands = [
-        ("MickeyRAR.Open", "Open with Mickey RAR (فتح باستخدام Mickey RAR)", ""),
-        ("MickeyRAR.ExtractHere", "Extract Here (فك الضغط هنا)", "--extract-here"),
-        ("MickeyRAR.ExtractToFolder", "Extract to subfolder (استخراج إلى مجلد)", "--extract-to-folder"),
-        ("MickeyRAR.ExtractTo", "Extract files... (استخراج إلى...)", "--extract-to"),
-        ("MickeyRAR.Add", "Add to archive with Mickey RAR...", "--add"),
-        ("MickeyRAR.Compress", "Compress to ZIP with Mickey RAR", "--compress"),
-        ("MickeyRAR.Email", "Compress to ZIP and email...", "--compress-email"),
+
+    let archive_applies_to = ARCHIVE_EXTENSIONS
+        .iter()
+        .map(|ext| format!("System.FileExtension:=\"{ext}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+
+    // Clean, organized context menu verbs without repeating the program name.
+    // Archive-only actions use AppliesTo so they only appear on archive files,
+    // while Compress actions appear on all files, folders, and multi-selections.
+    let commands: [(&str, &str, &str, bool); 7] = [
+        ("MickeyRAR.Open", "Open", "", true),
+        ("MickeyRAR.ExtractHere", "Extract here", "--extract-here", true),
+        ("MickeyRAR.ExtractToFolder", "Extract to folder", "--extract-to-folder", true),
+        ("MickeyRAR.ExtractTo", "Extract to...", "--extract-to", true),
+        ("MickeyRAR.Compress", "Compress files", "--compress", false),
+        ("MickeyRAR.Add", "Compress to...", "--add", false),
+        ("MickeyRAR.Email", "Compress and email...", "--compress-email", false),
     ];
-    for (verb, label, flag) in commands {
+    for (verb, label, flag, archives_only) in commands {
         let verb_key = format!(r"{command_store}\{verb}");
         let command_key = format!(r"{verb_key}\command");
         registry_value(&verb_key, "", label);
+        registry_value(&verb_key, "MUIVerb", label);
         registry_value(&verb_key, "Icon", &icon_val);
+        registry_value(&verb_key, "MultiSelectModel", "Player");
+        if archives_only {
+            registry_value(&verb_key, "AppliesTo", &archive_applies_to);
+        } else {
+            registry_delete_value(&verb_key, "AppliesTo");
+        }
         let cmd = if flag.is_empty() {
             format!("\"{executable_str}\" \"%1\"")
         } else {
@@ -199,16 +219,18 @@ fn register_context_menu(executable: &PathBuf) {
         };
         registry_value(&command_key, "", &cmd);
     }
-    for target in [
-        r"HKLM\Software\Classes\*\shell\MickeyRAR",
-        r"HKLM\Software\Classes\Directory\shell\MickeyRAR",
-        r"HKCU\Software\Classes\*\shell\MickeyRAR",
-        r"HKCU\Software\Classes\Directory\shell\MickeyRAR",
-    ] {
-        registry_value(target, "MUIVerb", "Mickey RAR");
-        registry_value(target, "SubCommands", "MickeyRAR.Open;MickeyRAR.ExtractHere;MickeyRAR.ExtractToFolder;MickeyRAR.ExtractTo;MickeyRAR.Add;MickeyRAR.Compress;MickeyRAR.Email");
-        registry_value(target, "Icon", &icon_val);
-    }
+
+    // Register once on AllFilesystemObjects so files, folders, and mixed
+    // file+folder multi-selections all work seamlessly without duplicates.
+    let target = r"HKLM\Software\Classes\AllFilesystemObjects\shell\MickeyRAR";
+    registry_value(target, "MUIVerb", "Mickey RAR");
+    registry_value(
+        target,
+        "SubCommands",
+        "MickeyRAR.Open;MickeyRAR.ExtractHere;MickeyRAR.ExtractToFolder;MickeyRAR.ExtractTo;|;MickeyRAR.Compress;MickeyRAR.Add;MickeyRAR.Email",
+    );
+    registry_value(target, "Icon", &icon_val);
+    registry_value(target, "MultiSelectModel", "Player");
 
     let extensions = ARCHIVE_EXTENSIONS;
 

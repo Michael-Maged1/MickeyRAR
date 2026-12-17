@@ -236,10 +236,12 @@ fn delete_registry_entries() {
         r"HKLM\Software\Classes\Directory\shell\MickeyRAR",
         r"HKLM\Software\Classes\Directory\Background\shell\MickeyRAR",
         r"HKLM\Software\Classes\Drive\shell\MickeyRAR",
+        r"HKLM\Software\Classes\AllFilesystemObjects\shell\MickeyRAR",
         r"HKCU\Software\Classes\*\shell\MickeyRAR",
         r"HKCU\Software\Classes\Directory\shell\MickeyRAR",
         r"HKCU\Software\Classes\Directory\Background\shell\MickeyRAR",
         r"HKCU\Software\Classes\Drive\shell\MickeyRAR",
+        r"HKCU\Software\Classes\AllFilesystemObjects\shell\MickeyRAR",
 
         // CommandStore subcommands HKLM & HKCU
         r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Open",
@@ -260,6 +262,7 @@ fn delete_registry_entries() {
         // WOW6432Node equivalents
         r"HKLM\Software\WOW6432Node\Classes\*\shell\MickeyRAR",
         r"HKLM\Software\WOW6432Node\Classes\Directory\shell\MickeyRAR",
+        r"HKLM\Software\WOW6432Node\Classes\AllFilesystemObjects\shell\MickeyRAR",
         r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.Open",
         r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.ExtractHere",
         r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\MickeyRAR.ExtractToFolder",

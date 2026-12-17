@@ -20,8 +20,8 @@ fn register_context_menu(executable: &PathBuf) {
     let command_store = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell";
     let executable = executable.display().to_string();
     let commands = [
-        ("MickeyRAR.Add", "Add to archive...", "--add"),
-        ("MickeyRAR.Compress", "Compress with Mickey RAR", "--compress"),
+        ("MickeyRAR.Compress", "Compress files", "--compress"),
+        ("MickeyRAR.Add", "Compress to...", "--add"),
         ("MickeyRAR.Email", "Compress and email...", "--compress-email"),
     ];
 
@@ -29,17 +29,16 @@ fn register_context_menu(executable: &PathBuf) {
         let verb_key = format!(r"{command_store}\{verb}");
         let command_key = format!(r"{verb_key}\command");
         registry_value(&verb_key, "", label);
+        registry_value(&verb_key, "MUIVerb", label);
+        registry_value(&verb_key, "MultiSelectModel", "Player");
         registry_value(&command_key, "", &format!("\"{executable}\" {flag} \"%1\""));
     }
 
-    for target in [
-        r"HKCU\Software\Classes\*\shell\MickeyRAR",
-        r"HKCU\Software\Classes\Directory\shell\MickeyRAR",
-    ] {
-        registry_value(target, "MUIVerb", "Mickey RAR");
-        registry_value(target, "SubCommands", "MickeyRAR.Add;MickeyRAR.Compress;MickeyRAR.Email");
-        registry_value(target, "Icon", &executable);
-    }
+    let target = r"HKCU\Software\Classes\AllFilesystemObjects\shell\MickeyRAR";
+    registry_value(target, "MUIVerb", "Mickey RAR");
+    registry_value(target, "SubCommands", "MickeyRAR.Compress;MickeyRAR.Add;MickeyRAR.Email");
+    registry_value(target, "Icon", &executable);
+    registry_value(target, "MultiSelectModel", "Player");
 }
 
 fn main() {

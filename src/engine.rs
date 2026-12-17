@@ -212,11 +212,29 @@ pub fn create_archive_command_args(
 }
 
 pub fn run_7z(args: &[OsString], cwd: Option<&Path>) -> Result<String, String> {
+    run_7z_with_priority(args, cwd, true)
+}
+
+/// Interactive 7-Zip invocation at normal CPU priority (used for drag-and-drop
+/// extraction so the user doesn't wait behind background priority throttling).
+pub fn run_7z_fast(args: &[OsString], cwd: Option<&Path>) -> Result<String, String> {
+    run_7z_with_priority(args, cwd, false)
+}
+
+fn run_7z_with_priority(args: &[OsString], cwd: Option<&Path>, low_priority: bool) -> Result<String, String> {
     let executables = candidate_7z_executables();
     for executable in executables {
         let mut cmd = Command::new(&executable);
+        cmd.stdin(Stdio::null());
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        {
+            let flags = if low_priority {
+                CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+            } else {
+                CREATE_NO_WINDOW
+            };
+            cmd.creation_flags(flags);
+        }
         cmd.args(args);
         if let Some(dir) = cwd { cmd.current_dir(dir); }
         match cmd.output() {
@@ -305,17 +323,21 @@ pub fn run_7z_cancellable_with_progress(
         command.stdin(Stdio::null());
         let err_output = Arc::new(std::sync::Mutex::new(String::new()));
         let err_output_clone = err_output.clone();
+        let has_mmt = args.iter().any(|a| a.to_string_lossy().starts_with("-mmt="));
         if progress.is_some() && !args.is_empty() {
             // Keep the operation switch first, then ask 7-Zip for progress data in UTF-8 with multi-threading.
-            command.arg(&args[0])
-                .arg("-bsp1")
-                .arg("-mmt=on")
-                .arg("-sccUTF-8")
-                .args(&args[1..]);
+            command.arg(&args[0]).arg("-bsp1");
+            if !has_mmt {
+                command.arg("-mmt=on");
+            }
+            command.arg("-sccUTF-8").args(&args[1..]);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
         } else if !args.is_empty() {
-            command.arg(&args[0])
-                .arg("-mmt=on")
+            command.arg(&args[0]);
+            if !has_mmt {
+                command.arg("-mmt=on");
+            }
+            command
                 .arg("-sccUTF-8")
                 .args(&args[1..])
                 .stdout(Stdio::null())

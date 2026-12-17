@@ -8,7 +8,7 @@ mod drag_drop;
 use engine::{
     ArchiveCreationOptions, CompressionSettings, ProgressHandle, RunOutcome,
     create_archive_command_args, delete_file_with_retry,
-    inspect_archive_encryption, run_7z, run_7z_cancellable_with_progress,
+    inspect_archive_encryption, run_7z, run_7z_cancellable_with_progress, run_7z_fast,
     test_archive_password_fast, validate_archive_members_safe,
 };
 use slint::{Model, ModelRc, VecModel, Timer, TimerMode};
@@ -1426,34 +1426,87 @@ fn run_context_extraction_with_options(
     Ok(())
 }
 
-fn coordinate_context_extraction(
+fn sanitize_archive_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "Archive".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn show_native_error_box(title: &str, message: &str) {
+    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let m: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            m.as_ptr(),
+            t.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_native_error_box(_title: &str, message: &str) {
+    eprintln!("{message}");
+}
+
+/// Collects a multi-file context menu selection spawned by Windows Explorer
+/// (which invokes one process per selected file) into a single batch.
+///
+/// Uses atomic `.tmp` -> `.txt` writes, an adaptive quiet-window debounce so
+/// large selections (10–100+ files) are all captured, and releases the Windows
+/// coordinator mutex immediately after draining the queue so subsequent actions
+/// are never blocked while a dialog or 7-Zip job is running.
+fn collect_context_batch(
+    queue_folder: &str,
+    mutex_name: &str,
     operation: &str,
     paths: Vec<PathBuf>,
-    arabic: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let queue_dir = std::env::temp_dir().join("MickeyRAR_Batch_Extract");
+) -> Option<(String, Vec<PathBuf>)> {
+    let queue_dir = std::env::temp_dir().join(queue_folder);
     let _ = fs::create_dir_all(&queue_dir);
 
-    let req_id = format!("{}_{}", std::process::id(), Instant::now().elapsed().as_nanos());
-    let req_file = queue_dir.join(format!("req_{}.txt", req_id));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base_name = format!("req_{}_{}", std::process::id(), nanos);
+    let tmp_file = queue_dir.join(format!("{base_name}.tmp"));
+    let req_file = queue_dir.join(format!("{base_name}.txt"));
 
-    // Write this instance's requested files to the shared queue directory
-    let mut content = format!("{}\n", operation);
+    let mut content = format!("{operation}\n");
     for p in &paths {
         content.push_str(&p.to_string_lossy());
         content.push('\n');
     }
-    let _ = fs::write(&req_file, content);
+    if fs::write(&tmp_file, &content).is_ok() {
+        let _ = fs::rename(&tmp_file, &req_file);
+    } else {
+        let _ = fs::write(&req_file, &content);
+    }
 
-    // Attempt to acquire the master coordinator lock
     #[cfg(windows)]
     let (is_master, mutex_handle) = {
-        let mutex_name: Vec<u16> = "Local\\MickeyRAR_Extract_Coordinator\0".encode_utf16().collect();
+        let name_wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = unsafe {
             windows_sys::Win32::System::Threading::CreateMutexW(
                 std::ptr::null(),
                 1,
-                mutex_name.as_ptr(),
+                name_wide.as_ptr(),
             )
         };
         let is_first = if handle.is_null() {
@@ -1469,17 +1522,48 @@ fn coordinate_context_extraction(
     let (is_master, mutex_handle): (bool, *mut std::ffi::c_void) = (true, std::ptr::null_mut());
 
     if !is_master {
-        // Another instance is already coordinating the extraction.
-        // Our request is already written in queue_dir, so exit cleanly without opening a window.
-        return Ok(());
+        #[cfg(windows)]
+        if !mutex_handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(mutex_handle);
+            }
+        }
+        return None;
     }
 
-    // Master instance: wait briefly (220ms) for Windows Explorer to finish launching
-    // any sibling instances for other selected archives so they write their requests.
-    thread::sleep(Duration::from_millis(220));
+    // Adaptive quiet-window debounce: keep waiting as long as Explorer is still
+    // spawning sibling processes (new .txt/.tmp files arriving), then stop once
+    // the queue has been quiet for 260ms (capped at 2000ms total).
+    let batch_start = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let quiet_window = Duration::from_millis(260);
+    let max_wait = Duration::from_millis(2000);
 
-    // Collect all archives from queue_dir
-    let mut all_archives = Vec::new();
+    loop {
+        let mut any_in_flight = false;
+        if let Ok(entries) = fs::read_dir(&queue_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if ext == "tmp" {
+                    any_in_flight = true;
+                    last_activity = Instant::now();
+                } else if ext == "txt" && seen_files.insert(p) {
+                    last_activity = Instant::now();
+                }
+            }
+        }
+        if (!any_in_flight && last_activity.elapsed() >= quiet_window)
+            || batch_start.elapsed() >= max_wait
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(35));
+    }
+
+    let mut all_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut final_op = operation.to_string();
 
     if let Ok(entries) = fs::read_dir(&queue_dir) {
@@ -1497,8 +1581,13 @@ fn coordinate_context_extraction(
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             let p = PathBuf::from(trimmed);
-                            if p.exists() && !all_archives.contains(&p) {
-                                all_archives.push(p);
+                            let key = if cfg!(windows) {
+                                trimmed.to_ascii_lowercase()
+                            } else {
+                                trimmed.to_string()
+                            };
+                            if p.exists() && seen_keys.insert(key) {
+                                all_paths.push(p);
                             }
                         }
                     }
@@ -1508,25 +1597,43 @@ fn coordinate_context_extraction(
         }
     }
 
-    if all_archives.is_empty() {
-        all_archives = paths;
-    }
-
-    let result = match final_op.as_str() {
-        "--extract-here" => run_context_extract_here(all_archives, arabic),
-        "--extract-to-folder" => run_context_extract_to_folder(all_archives, arabic),
-        "--extract-to" => run_context_extract_to(all_archives, arabic),
-        _ => run_context_extract_here(all_archives, arabic),
-    };
-
+    // Release the coordinator mutex IMMEDIATELY after collecting the batch so
+    // future context-menu invocations are never blocked while we compress/extract.
     #[cfg(windows)]
     if !mutex_handle.is_null() {
         unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(mutex_handle);
             windows_sys::Win32::Foundation::CloseHandle(mutex_handle);
         }
     }
 
-    result
+    if all_paths.is_empty() {
+        all_paths = paths;
+    }
+
+    Some((final_op, all_paths))
+}
+
+fn coordinate_context_extraction(
+    operation: &str,
+    paths: Vec<PathBuf>,
+    arabic: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((final_op, all_archives)) = collect_context_batch(
+        "MickeyRAR_Batch_Extract",
+        "Local\\MickeyRAR_Extract_Coordinator",
+        operation,
+        paths,
+    ) else {
+        return Ok(());
+    };
+
+    match final_op.as_str() {
+        "--extract-here" => run_context_extract_here(all_archives, arabic),
+        "--extract-to-folder" => run_context_extract_to_folder(all_archives, arabic),
+        "--extract-to" => run_context_extract_to(all_archives, arabic),
+        _ => run_context_extract_here(all_archives, arabic),
+    }
 }
 
 fn run_context_extract_here(paths: Vec<PathBuf>, arabic: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1551,101 +1658,21 @@ fn coordinate_context_compression(
     paths: Vec<PathBuf>,
     arabic: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let queue_dir = std::env::temp_dir().join("MickeyRAR_Batch_Compress");
-    let _ = fs::create_dir_all(&queue_dir);
-
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let req_file = queue_dir.join(format!("req_{}_{}.txt", std::process::id(), nanos));
-
-    let mut content = format!("{}\n", operation);
-    for p in &paths {
-        content.push_str(&p.to_string_lossy());
-        content.push('\n');
-    }
-    let _ = fs::write(&req_file, content);
-
-    // Attempt to acquire the master coordinator lock so only ONE window opens
-    #[cfg(windows)]
-    let (is_master, mutex_handle) = {
-        let mutex_name: Vec<u16> = "Local\\MickeyRAR_Compress_Coordinator\0".encode_utf16().collect();
-        let handle = unsafe {
-            windows_sys::Win32::System::Threading::CreateMutexW(
-                std::ptr::null(),
-                1,
-                mutex_name.as_ptr(),
-            )
-        };
-        let is_first = if handle.is_null() {
-            true
-        } else {
-            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            err != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
-        };
-        (is_first, handle)
+    let Some((final_op, all_paths)) = collect_context_batch(
+        "MickeyRAR_Batch_Compress",
+        "Local\\MickeyRAR_Compress_Coordinator",
+        operation,
+        paths,
+    ) else {
+        return Ok(());
     };
 
-    #[cfg(not(windows))]
-    let (is_master, mutex_handle): (bool, *mut std::ffi::c_void) = (true, std::ptr::null_mut());
-
-    if !is_master {
-        // Our paths are already queued in queue_dir; let the master instance handle everything.
-        return Ok(());
-    }
-
-    // Wait briefly so Explorer finishes spawning sibling processes for the rest of the selection.
-    thread::sleep(Duration::from_millis(280));
-
-    let mut all_paths: Vec<PathBuf> = Vec::new();
-    let mut final_op = operation.to_string();
-
-    if let Ok(entries) = fs::read_dir(&queue_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("txt") {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    let mut lines = text.lines();
-                    if let Some(op) = lines.next() {
-                        if !op.trim().is_empty() {
-                            final_op = op.trim().to_string();
-                        }
-                    }
-                    for line in lines {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            let p = PathBuf::from(trimmed);
-                            if p.exists() && !all_paths.contains(&p) {
-                                all_paths.push(p);
-                            }
-                        }
-                    }
-                }
-                let _ = fs::remove_file(&path);
-            }
-        }
-    }
-
-    if all_paths.is_empty() {
-        all_paths = paths;
-    }
-
-    let result = match final_op.as_str() {
+    match final_op.as_str() {
         "--add" => run_archive_dialog(all_paths, arabic),
         "--compress-email" => run_context_compression_with_email(all_paths, arabic, true),
         "--compress" => run_context_compression_with_email(all_paths, arabic, false),
         _ => run_context_compression_with_email(all_paths, arabic, false),
-    };
-
-    #[cfg(windows)]
-    if !mutex_handle.is_null() {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(mutex_handle);
-        }
     }
-
-    result
 }
 
 fn run_context_compression_with_email(
@@ -1656,11 +1683,15 @@ fn run_context_compression_with_email(
     if paths.is_empty() { return Err("No files were selected".into()); }
     let folder = paths[0].parent().ok_or("Cannot determine the selected file folder")?.to_path_buf();
     let default_stem = if paths.len() == 1 {
-        paths[0].file_stem().unwrap_or_default().to_string_lossy().to_string()
+        if paths[0].is_dir() {
+            paths[0].file_name().unwrap_or_default().to_string_lossy().to_string()
+        } else {
+            paths[0].file_stem().unwrap_or_default().to_string_lossy().to_string()
+        }
     } else {
-        folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "MickeyRAR-archive".into())
+        folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Archive".into())
     };
-    let stem = if default_stem.trim().is_empty() { "MickeyRAR-archive".to_string() } else { default_stem };
+    let stem = sanitize_archive_stem(&default_stem);
     let mut output = folder.join(format!("{stem}.zip"));
     let mut suffix = 2;
     while output.exists() {
@@ -2263,6 +2294,8 @@ fn show_folder(ui: &MainWindow, state: &Rc<RefCell<AppState>>) -> Result<(), Str
             match built {
                 Ok((entries, total_folders, total_files, total_bytes)) => {
                     ui.set_location(folder_bg.display().to_string().into());
+                    ui.set_in_archive(false);
+                    ui.set_selected_count(0);
                     ui.set_entries(ModelRc::new(VecModel::from(entries)));
                     ui.set_selected_index(-1);
                     let sel_msg = if arabic {
@@ -2656,6 +2689,8 @@ fn show_archive(ui: &MainWindow, state: &Rc<RefCell<AppState>>,
         sort_file_entries(&mut entries, sort_col, sort_asc);
         let location = format!("{}\\[Search: {}]", archive.display(), search_query);
         ui.set_location(location.into());
+        ui.set_in_archive(true);
+        ui.set_selected_count(0);
         ui.set_entries(ModelRc::new(VecModel::from(entries)));
         ui.set_selected_index(-1);
         let sel_msg = if arabic { "تم تحديد 0 بايت في 0 ملفات" } else { "Selected 0 bytes in 0 files" };
@@ -2850,6 +2885,8 @@ fn show_archive(ui: &MainWindow, state: &Rc<RefCell<AppState>>,
         format!("{}\\{}", archive.display(), current_dir.replace('/', "\\"))
     };
     ui.set_location(location.into());
+    ui.set_in_archive(true);
+    ui.set_selected_count(0);
     ui.set_entries(ModelRc::new(VecModel::from(entries)));
     ui.set_selected_index(-1);
     let sel_msg = if arabic {
@@ -3260,6 +3297,7 @@ where
     } else {
         format!("Selected {} bytes in {} files", format_size(sel_bytes), sel_files)
     };
+    ui.set_selected_count(sel_files as i32);
     ui.set_selected_info(info.into());
 }
 
@@ -4734,10 +4772,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let arabic = load_language().is_arabic();
         match operation.as_str() {
             "--add" | "--compress" | "--compress-email" => {
-                return coordinate_context_compression(operation.as_str(), paths, arabic);
+                if let Err(err) = coordinate_context_compression(operation.as_str(), paths, arabic) {
+                    show_native_error_box(
+                        if arabic { "خطأ في الضغط" } else { "Compression Error" },
+                        &err.to_string(),
+                    );
+                    return Err(err);
+                }
+                return Ok(());
             }
             "--extract-here" | "--extract-to" | "--extract-to-folder" => {
-                return coordinate_context_extraction(operation.as_str(), paths, arabic);
+                if let Err(err) = coordinate_context_extraction(operation.as_str(), paths, arabic) {
+                    show_native_error_box(
+                        if arabic { "خطأ في فك الضغط" } else { "Extraction Error" },
+                        &err.to_string(),
+                    );
+                    return Err(err);
+                }
+                return Ok(());
             }
             _ => {}
         }
@@ -5521,70 +5573,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     let on_drop: Box<dyn FnOnce() -> bool> = Box::new(move || {
                         extracted_flag_cb.set(true);
-                        let staging_dir = session_for_drop.join(".extract_staging");
-                        if let Err(e) = std::fs::create_dir_all(&staging_dir) {
-                            *drop_error_cb.borrow_mut() = Some(format!("Cannot create staging dir: {e}"));
-                            return false;
-                        }
+                        drag_drop::windows::set_wait_cursor();
+                        drag_drop::windows::pump_paint_messages();
 
-                        let mut out_arg = std::ffi::OsString::from("-o");
-                        out_arg.push(staging_dir.as_os_str());
-                        let mut args: Vec<std::ffi::OsString> = vec![
-                            std::ffi::OsString::from("x"),
-                            std::ffi::OsString::from("-y"),
-                            std::ffi::OsString::from("-mmt=on"),
-                            std::ffi::OsString::from("-sccUTF-8"),
-                            out_arg,
-                        ];
-                        if let Some(ref pwd) = cached_pwd {
-                            args.push(std::ffi::OsString::from(format!("-p{pwd}")));
-                        } else {
-                            // Non-interactive empty password so 7z fails fast instead of hanging on stdin
-                            args.push(std::ffi::OsString::from("-p"));
-                        }
-                        args.push(archive_for_drop.as_os_str().to_owned());
-                        args.push(std::ffi::OsString::from("--"));
-                        for (full, _, is_dir) in &items_for_drop {
-                            let norm = full.replace('\\', "/");
-                            args.push(std::ffi::OsString::from(&norm));
-                            if *is_dir {
-                                args.push(std::ffi::OsString::from(format!("{norm}/*")));
+                        // Run 7-Zip extraction + file staging on a background thread at normal
+                        // priority while pumping Windows paint/timer messages so Mickey RAR
+                        // never freezes or shows "Not Responding" during drag-out extraction.
+                        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+                        thread::spawn(move || {
+                            let staging_dir = session_for_drop.join(".extract_staging");
+                            if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+                                let _ = tx.send(Err(format!("Cannot create staging dir: {e}")));
+                                return;
                             }
-                        }
 
-                        if let Err(e) = run_7z(&args, None) {
-                            let _ = std::fs::remove_dir_all(&staging_dir);
-                            *drop_error_cb.borrow_mut() = Some(e);
-                            return false;
-                        }
-
-                        // Atomically replace each 0-byte placeholder with the real extracted item
-                        let mut any_moved = false;
-                        for (full, base_name, is_dir) in &items_for_drop {
-                            let rel = full.replace('/', std::path::MAIN_SEPARATOR_STR);
-                            let extracted_src = staging_dir.join(&rel);
-                            let safe_name = Path::new(base_name)
-                                .file_name()
-                                .map(|n| n.to_os_string())
-                                .unwrap_or_else(|| std::ffi::OsString::from(base_name));
-                            let target_dst = session_for_drop.join(&safe_name);
-                            if extracted_src.exists() {
+                            let mut out_arg = std::ffi::OsString::from("-o");
+                            out_arg.push(staging_dir.as_os_str());
+                            let mut args: Vec<std::ffi::OsString> = vec![
+                                std::ffi::OsString::from("x"),
+                                std::ffi::OsString::from("-y"),
+                                std::ffi::OsString::from("-mmt=on"),
+                                std::ffi::OsString::from("-sccUTF-8"),
+                                out_arg,
+                            ];
+                            if let Some(ref pwd) = cached_pwd {
+                                args.push(std::ffi::OsString::from(format!("-p{pwd}")));
+                            } else {
+                                // Non-interactive empty password so 7z fails fast instead of hanging on stdin
+                                args.push(std::ffi::OsString::from("-p"));
+                            }
+                            args.push(archive_for_drop.as_os_str().to_owned());
+                            args.push(std::ffi::OsString::from("--"));
+                            for (full, _, is_dir) in &items_for_drop {
+                                let norm = full.replace('\\', "/");
+                                args.push(std::ffi::OsString::from(&norm));
                                 if *is_dir {
-                                    let _ = std::fs::remove_dir_all(&target_dst);
-                                } else {
-                                    let _ = std::fs::remove_file(&target_dst);
+                                    args.push(std::ffi::OsString::from(format!("{norm}/*")));
                                 }
-                                if std::fs::rename(&extracted_src, &target_dst).is_ok() {
-                                    any_moved = true;
+                            }
+
+                            if let Err(e) = run_7z_fast(&args, None) {
+                                let _ = std::fs::remove_dir_all(&staging_dir);
+                                let _ = tx.send(Err(e));
+                                return;
+                            }
+
+                            // Atomically replace each 0-byte placeholder with the real extracted item
+                            let mut any_moved = false;
+                            for (full, base_name, is_dir) in &items_for_drop {
+                                let rel = full.replace('/', std::path::MAIN_SEPARATOR_STR);
+                                let extracted_src = staging_dir.join(&rel);
+                                let safe_name = Path::new(base_name)
+                                    .file_name()
+                                    .map(|n| n.to_os_string())
+                                    .unwrap_or_else(|| std::ffi::OsString::from(base_name));
+                                let target_dst = session_for_drop.join(&safe_name);
+                                if extracted_src.exists() {
+                                    if *is_dir {
+                                        let _ = std::fs::remove_dir_all(&target_dst);
+                                    } else {
+                                        let _ = std::fs::remove_file(&target_dst);
+                                    }
+                                    if std::fs::rename(&extracted_src, &target_dst).is_ok() {
+                                        any_moved = true;
+                                    }
+                                }
+                            }
+                            let _ = std::fs::remove_dir_all(&staging_dir);
+                            if !any_moved {
+                                let _ = tx.send(Err("Extracted item not found".into()));
+                            } else {
+                                let _ = tx.send(Ok(()));
+                            }
+                        });
+
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(15)) {
+                                Ok(Ok(())) => return true,
+                                Ok(Err(e)) => {
+                                    *drop_error_cb.borrow_mut() = Some(e);
+                                    return false;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    drag_drop::windows::set_wait_cursor();
+                                    drag_drop::windows::pump_paint_messages();
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    *drop_error_cb.borrow_mut() = Some("Extraction worker stopped unexpectedly".into());
+                                    return false;
                                 }
                             }
                         }
-                        let _ = std::fs::remove_dir_all(&staging_dir);
-                        if !any_moved {
-                            *drop_error_cb.borrow_mut() = Some("Extracted item not found".into());
-                            return false;
-                        }
-                        true
                     });
 
                     match drag_drop::windows::start_drag_drop_deferred(&path_refs, on_drop) {

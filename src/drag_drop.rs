@@ -117,6 +117,72 @@ pub mod windows {
         fn CoTaskMemFree(pv: *mut c_void);
     }
 
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    const PM_REMOVE: u32 = 0x0001;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_NCPAINT: u32 = 0x0085;
+    const WM_TIMER: u32 = 0x0113;
+    const IDC_WAIT: *const u16 = 32514 as *const u16;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PeekMessageW(
+            lpmsg: *mut Msg,
+            hwnd: isize,
+            wmsgfiltermin: u32,
+            wmsgfiltermax: u32,
+            wremovemsg: u32,
+        ) -> i32;
+        fn TranslateMessage(lpmsg: *const Msg) -> i32;
+        fn DispatchMessageW(lpmsg: *const Msg) -> isize;
+        fn ReleaseCapture() -> i32;
+        fn LoadCursorW(hinstance: isize, lpcursorname: *const u16) -> isize;
+        fn SetCursor(hcursor: isize) -> isize;
+    }
+
+    /// Safely pumps only paint and timer messages while waiting on a background
+    /// extraction thread during OLE drag-and-drop. This keeps the window responsive
+    /// and prevents Windows "Not Responding" ghosting without risking input re-entrancy.
+    pub fn pump_paint_messages() {
+        unsafe {
+            let mut msg: Msg = std::mem::zeroed();
+            for &(min_msg, max_msg) in &[
+                (WM_PAINT, WM_PAINT),
+                (WM_ERASEBKGND, WM_ERASEBKGND),
+                (WM_NCPAINT, WM_NCPAINT),
+                (WM_TIMER, WM_TIMER),
+            ] {
+                let mut count = 0;
+                while count < 32 && PeekMessageW(&mut msg, 0, min_msg, max_msg, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    count += 1;
+                }
+            }
+        }
+    }
+
+    /// Shows the standard Windows wait cursor while a drop extraction is running.
+    pub fn set_wait_cursor() {
+        unsafe {
+            let cursor = LoadCursorW(0, IDC_WAIT);
+            if cursor != 0 {
+                SetCursor(cursor);
+            }
+        }
+    }
+
     type ReleaseFn = unsafe extern "system" fn(this: *mut c_void) -> u32;
     type BindToHandlerFn = unsafe extern "system" fn(
         this: *mut c_void,
@@ -235,8 +301,14 @@ pub mod windows {
     }
 
     fn to_wide_path(path: &Path) -> Vec<u16> {
-        let clean = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let s = clean.to_string_lossy();
+        let s = if path.is_absolute() {
+            path.to_string_lossy().into_owned()
+        } else {
+            path.canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        };
         let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', "\\");
         std::ffi::OsStr::new(&stripped)
             .encode_wide()
@@ -384,6 +456,10 @@ pub mod windows {
                 &mut effect,
             );
 
+            // Ensure mouse capture is cleanly released so the Slint window
+            // doesn't stay stuck in a pressed state after OLE swallows WM_LBUTTONUP.
+            let _ = ReleaseCapture();
+
             if !drop_source.is_null() {
                 drop_source_release(drop_source);
             }
@@ -410,4 +486,6 @@ pub mod windows {
     ) -> Result<u32, String> {
         Err("Drag and drop is only supported on Windows".into())
     }
+    pub fn pump_paint_messages() {}
+    pub fn set_wait_cursor() {}
 }
